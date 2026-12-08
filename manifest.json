@@ -1,7 +1,7 @@
 {
-  "name": "Momentum Coach AI",
+  "name": "Momentum Coach",
   "short_name": "Momentum",
-  "description": "バレーボールの流れを読むAIコーチ — タイムアウト判定・崩れ予報・フォーム解析",
+  "description": "バレーボールの試合の流れを見える化し、タイムアウトの取り時を知らせるアプリ",
   "lang": "ja",
   "start_url": ".",
   "scope": ".",

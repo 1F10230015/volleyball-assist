@@ -118,17 +118,17 @@ function assessThreat(log, us, them, labelOf, toFactor = 0.45, target = SET_TARG
   }
   const tail = since.slice(-3);
   if (tail.length === 3 && tail.every(r => r.e === -1 && tKey(r.target) === tKey(tail[0].target))) {
-    score += 1.0; factors.push({ label: `${labelOf(tail[0].target)}に繰り返し攻略されている`, v: 1.0 });
+    score += 1.0; factors.push({ label: tail[0].target.team === "us" ? "同じ選手のミスが続いている" : tail[0].target.unknown || !(tail[0].target.idx >= 0) ? "同じ形の失点が続いている" : `${labelOf(tail[0].target)}に続けて取られている`, v: 1.0 });
   }
   const k = Math.min(4, series.length - 1);
   const dM = m - series[series.length - 1 - k];
   if (dM < -0.8) {
     const v = Math.min(2.0, -dM * 0.7);
-    score += v; factors.push({ label: "流れが急降下中", v });
+    score += v; factors.push({ label: "流れが急に悪くなった", v });
   }
   if (m < -1.5) {
     const v = Math.min(1.5, (-m - 1.5) * 0.6);
-    score += v; factors.push({ label: "モメンタムが劣勢圏", v });
+    score += v; factors.push({ label: "流れが相手側にある", v });
   }
   const lead = us - them;
   if (lead > 0) {
@@ -174,29 +174,41 @@ async function callClaude(prompt, apiKey) {
   } catch { return null; }
 }
 
-// ====== ★状況対応アドバイス生成(ルールベース) ======
-// API未接続でも「その時の失点パターン・スコア状況」から毎回組み立てる。固定文の使い回しをしない。
-function buildBenchAdvice(recent, labelOf, opts = {}) {
-  const losses = recent.filter(r => r.e === -1).slice(-5);
-  const byPattern = {};
-  losses.forEach(r => { const k = `${r.play}|${tKey(r.target)}`; byPattern[k] = (byPattern[k] || 0) + 1; });
-  const top = Object.entries(byPattern).sort((a, b) => b[1] - a[1])[0];
-  let reason = "連続失点で流れが相手にある";
-  let core = "サーブカットから丁寧に。まず3本で確実に相手コートへ返すこと。";
-  if (top) {
-    const [k, n] = top;
-    const play = k.split("|")[0];
-    const target = losses.find(r => `${r.play}|${tKey(r.target)}` === k)?.target;
-    const name = target ? labelOf(target) : "相手エース";
-    if (play === "被スパイク") { reason = `${name}に${n}本決められている`; core = `ブロックは${name}に的を絞ること。レシーブはクロス側に1人固定し、フェイントケアを1歩前へ。`; }
-    else if (play === "被サーブ") { reason = `サーブで${n}本崩されている`; core = `サーブカットの担当範囲を全員で声出し確認。1歩下がって構え、強打は上に当てて高く上げるだけでいい。`; }
-    else if (play === "被ブロック") { reason = `スパイクを${n}本止められている`; core = `同じコースに打ちすぎている。次はブロックの外を抜くか、軟打・プッシュで裏を狙うこと。`; }
-    else if (play === "自滅エラー") { reason = `自滅エラーが${n}本続いている`; core = `難しいプレーは全部封印。トスは高く確実に、迷ったら相手コート奥に深く返すだけでいい。`; }
+// ====== ★ベンチに見せる「記録された事実」 ======
+// APIキーが無いときは戦術の指示文を作らない(コースや守備位置は記録しておらず、定型文では的外れになるため)。
+// 代わりに、実際に記録した得点・失点から分かることだけを並べ、対策は人が決める。
+const LOSS_WORDS = { "被スパイク": "相手のスパイク", "被サーブ": "相手のサービスエース", "被ブロック": "相手のブロック", "自滅エラー": "自分たちのミス" };
+// 記録者が選手を選んだプレーだけを本数順に集計(不明な選手・自動で割り当てたサーバーは数えない)
+function topPlayers(rs, plays) {
+  const by = {};
+  rs.forEach(r => {
+    const t = r.target;
+    if (!plays.includes(r.play) || !t || t.unknown || t.idx == null || t.idx < 0) return;
+    const k = `${tKey(t)}-${t.libName || ""}`;
+    (by[k] = by[k] || { t, n: 0 }).n++;
+  });
+  return Object.values(by).filter(x => x.n >= 2).sort((a, b) => b.n - a.n);
+}
+function buildBenchFacts(rallies, labelOf, { us, them, target }) {
+  const facts = [];
+  const last8 = rallies.slice(-8);
+  let streak = 0;
+  for (let i = rallies.length - 1; i >= 0 && rallies[i].e === -1; i--) streak++;
+  if (them >= target - 1 && them > us) facts.push(`相手のセットポイント(${us}-${them})`);
+  // 連続失点中ならその連続分、そうでなければ直近8ラリーの失点を内訳の対象にする
+  const losses = streak >= 2 ? rallies.slice(-streak) : last8.filter(r => r.e === -1);
+  if (streak >= 2) facts.push(`${streak}連続失点中(${us}-${them})`);
+  else if (last8.length) facts.push(`直近${last8.length}ラリー: ${last8.length - losses.length}得点・${losses.length}失点`);
+  if (losses.length) {
+    const by = {};
+    losses.forEach(r => { by[r.play] = (by[r.play] || 0) + 1; });
+    facts.push("失点の内訳: " + Object.entries(by).sort((a, b) => b[1] - a[1]).map(([p, n]) => `${LOSS_WORDS[p] || p} ${n}本`).join("、"));
   }
-  const tail = opts.deuce ? "デュースは1本ずつ。サーブとカットの確実性だけを考えよう。"
-    : opts.setPointThem ? "相手のセットポイントだが1本返せば流れは戻る。思い切っていこう。"
-      : opts.lead <= -4 ? `${-opts.lead}点差はまだ1本ずつで届く距離。焦らず積み上げよう。` : "";
-  return { reason, advice: (core + tail).slice(0, 120) };
+  const hurt = topPlayers(last8.filter(r => r.e === -1), ["被スパイク", "被ブロック"])[0];
+  if (hurt) facts.push(`${labelOf(hurt.t)}に直近${last8.length}ラリーで${hurt.n}本取られている`);
+  const hot = topPlayers(rallies.filter(r => r.e === 1), ["スパイク"]);
+  if (hot.length) facts.push("このセットよく決めている選手: " + hot.filter(x => x.n === hot[0].n).slice(0, 2).map(x => `${labelOf(x.t)}(${x.n}本)`).join("、"));
+  return facts.length ? facts : ["まだ記録が少ないため、表示できる情報がありません"];
 }
 
 // ====== 第2段階: LLM最終判定 ======
@@ -214,11 +226,13 @@ adviceでは選手名・ポジションを使って具体的に指示するこ�
   return parsed && typeof parsed.alert === "boolean" ? parsed : null;
 }
 
-// ルールベース判定: アラート可否は警戒度、文面はその時の失点パターンから組み立てる
-function localVerdict(threat, recent, labelOf, opts) {
+// ルールベース判定: アラート可否は警戒度。理由には、実際に警戒度を上げた(下げた)要因をそのまま出す
+function localVerdict(threat, facts) {
   const alert = threat.score >= LOCAL_ALERT_THRESHOLD;
-  const { reason, advice } = buildBenchAdvice(recent, labelOf, opts);
-  return { alert, urgency: alert ? 4 : 2, reason, advice, offline: true };
+  const up = threat.factors.filter(f => f.v > 0).sort((a, b) => b.v - a.v).map(f => f.label);
+  const down = threat.factors.filter(f => f.v < 0).map(f => f.label);
+  const reason = alert ? up.slice(0, 3).join("、") : (down[0] || "まだ提案の基準に届いていない");
+  return { alert, urgency: alert ? 4 : 2, reason, facts, offline: true };
 }
 
 function next3Outcome(log, fromIndex) {
@@ -431,22 +445,22 @@ function forecastCollapse(recent, patterns, opts = {}) {
   if (typeof pExt === "number" && (patterns.seen?.[trailing] || 0) >= 3) { risk = Math.round(risk * 0.45 + pExt * 100 * 0.55); learnedHit = true; }
   // 定石トリガー(バレーの崩れの典型)
   const last2 = losses.slice(-2).map(r => r.play);
-  if (last2.length === 2 && last2.every(p => p === "被サーブ")) { risk += 15; trigger = "サーブで連続ブレイク中 — 崩れの典型パターン"; }
-  else if (losses.filter(r => r.play === "自滅エラー").length >= 2) { risk += 12; trigger = "自滅エラーの連鎖 — 最も危険な崩れ方"; }
-  else if (last2.length === 2 && last2.every(p => p === "被スパイク")) { risk += 9; trigger = "同じ攻撃に連続で抜かれている"; }
+  if (last2.length === 2 && last2.every(p => p === "被サーブ")) { risk += 15; trigger = "相手のサービスエースが2本続いている"; }
+  else if (losses.filter(r => r.play === "自滅エラー").length >= 2) { risk += 12; trigger = "この連続失点の中に、自分たちのミスが2本以上ある"; }
+  else if (last2.length === 2 && last2.every(p => p === "被スパイク")) { risk += 9; trigger = "相手のスパイクで2本続けて失点している"; }
   if (opts.justLostServe && trailing >= 1) risk += 7;
   if (opts.dM < -0.4) risk += Math.min(12, -opts.dM * 9);
   // 学習した引き金(過去の崩れがどのプレーから始まったか)で文面を補強
   if (!trigger && trailing >= 1 && patterns?.ready && patterns.topTriggers[0]?.pct >= 0.4) {
     const t = patterns.topTriggers[0];
-    trigger = `過去の崩れの${Math.round(t.pct * 100)}%が「${t.play}」から始まっている`; learnedHit = true;
+    trigger = `過去の連続失点の${Math.round(t.pct * 100)}%が「${t.play}」から始まっている`; learnedHit = true;
   }
   risk = Math.max(0, Math.min(99, Math.round(risk)));
-  const level = risk < 20 ? { i: "☀️", t: "安定", c: "#46d68c" }
-    : risk < 40 ? { i: "🌤", t: "おおむね安定", c: "#46d68c" }
-      : risk < 60 ? { i: "☁️", t: "雲行きが怪しい", c: "#FFC83D" }
-        : risk < 78 ? { i: "🌧", t: "崩れの兆候", c: "#FF8C42" }
-          : { i: "⛈", t: "崩壊警報", c: "#FF4A3D" };
+  const level = risk < 20 ? { i: "☀️", t: "低い", c: "#46d68c" }
+    : risk < 40 ? { i: "🌤", t: "やや低い", c: "#46d68c" }
+      : risk < 60 ? { i: "☁️", t: "やや高い", c: "#FFC83D" }
+        : risk < 78 ? { i: "🌧", t: "高い", c: "#FF8C42" }
+          : { i: "⛈", t: "とても高い", c: "#FF4A3D" };
   return { risk, trailing, trigger, level, learnedHit };
 }
 
@@ -1037,7 +1051,7 @@ export default function MomentumCoach() {
     setJudging(true);
     const ctx = { us, them, timeoutsLeft, m, dM: threat.dM, streak: threat.streak, score: threat.score, factors: threat.factors, recent: rallies.slice(-8), labelOf, serving: rot.serving, wp, learnNote: lp?.note, target: setTarget, apiKey };
     judgeWithLLM(ctx).then(v => {
-      const result = v || localVerdict(threat, rallies.slice(-8), labelOf, { deuce: isDeuce, setPointThem, lead: us - them });
+      const result = v || localVerdict(threat, benchFacts());
       setJudging(false);
       const rec = { atIndex: log.length, alert: result.alert, urgency: result.urgency, reason: result.reason, us, them, m: +m.toFixed(2), action: result.alert ? "pending" : "hold" };
       setVerdicts(vs => [...vs, rec]);
@@ -1114,14 +1128,15 @@ export default function MomentumCoach() {
     if (last.type === "timeout" && (last.team ?? "us") === "us") setTimeoutsLeft(n => Math.min(MAX_TIMEOUTS, n + 1));
     setLog(l => l.slice(0, -1));
   };
-  const contextAdvice = () => buildBenchAdvice(rallies.slice(-8), labelOf, { deuce: isDeuce, setPointThem, lead: us - them }).advice;
+  const benchFacts = () => buildBenchFacts(rallies, labelOf, { us, them, target: setTarget });
   const takeTimeout = () => {
     setVerdicts(vs => vs.map(v => v.atIndex === alert?.recIndex ? { ...v, action: "taken" } : v));
     setLog(l => [...l, { type: "timeout", team: "us", t: Date.now() }]);
     setTimeoutsLeft(n => n - 1);
-    const advice = alert?.advice || contextAdvice();
-    setTimeoutS({ advice, sec: 30 });
-    if (voiceOn) speak(advice); // ★30秒間に音声で指示を読み上げ(画面を見せながら耳でも伝わる)
+    const advice = alert?.advice || null; // Claudeが作った助言がある時だけ。無ければ記録された事実を出す
+    const facts = advice ? null : benchFacts();
+    setTimeoutS({ advice, facts, sec: 30 });
+    if (voiceOn) speak(advice || facts.join("。")); // ★30秒間に音声で読み上げ(画面を見せながら耳でも伝わる)
     setAlertS(null); setVerdict(null);
   };
   // ★手動タイムアウト(どちらのチームが取ったかを記録 → TO効果の学習データになる)
@@ -1129,9 +1144,9 @@ export default function MomentumCoach() {
     if (timeoutsLeft <= 0) return;
     setLog(l => [...l, { type: "timeout", team: "us", t: Date.now() }]);
     setTimeoutsLeft(n => n - 1);
-    const advice = contextAdvice();
-    setTimeoutS({ advice, sec: 30 });
-    if (voiceOn) speak(advice);
+    const facts = benchFacts();
+    setTimeoutS({ facts, sec: 30 });
+    if (voiceOn) speak(facts.join("。"));
     setAlertS(null); setVerdict(null);
   };
   const manualTimeoutThem = () => { setLog(l => [...l, { type: "timeout", team: "them", t: Date.now() }]); setTicker("相手ベンチがタイムアウト。うちの流れを嫌がったか。"); };
@@ -1755,7 +1770,7 @@ export default function MomentumCoach() {
     x.fillStyle = g; x.fillRect(0, 0, 1080, 1350);
     // ヘッダー
     x.fillStyle = "rgba(255,255,255,.85)"; x.font = F(800, 30); x.textAlign = "center";
-    x.fillText("🏐 MOMENTUM COACH AI", 540, 88);
+    x.fillText("🏐 MOMENTUM COACH", 540, 88);
     x.fillStyle = "#fff"; x.font = F(900, 52);
     const title = (matchTitle.trim() || `${teamName}の試合`).slice(0, 16);
     x.fillText(title, 540, 168);
@@ -1803,7 +1818,7 @@ export default function MomentumCoach() {
     });
     // フッター
     x.fillStyle = "rgba(255,255,255,.85)"; x.font = F(700, 24);
-    x.fillText("Momentum Coach AI — 流れを読むAIコーチ", 540, 1320);
+    x.fillText("Momentum Coach — 試合の流れを見える化", 540, 1320);
     const a = document.createElement("a");
     a.href = cv.toDataURL("image/png");
     a.download = `match_${Date.now()}.png`;
@@ -2159,7 +2174,7 @@ export default function MomentumCoach() {
           {/* ============ ホーム画面(プロフィール+育成) ============ */}
           <div style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, marginTop: 6 }}>
             <span style={{ fontSize: 22 }}>🏐</span>
-            <span style={{ fontFamily: "'Baloo 2'", fontSize: 18, fontWeight: 800, letterSpacing: 1, color: C.txt }}>MOMENTUM COACH AI</span>
+            <span style={{ fontFamily: "'Baloo 2'", fontSize: 18, fontWeight: 800, letterSpacing: 1, color: C.txt }}>MOMENTUM COACH{apiKey ? " AI" : ""}</span>
           </div>
 
           {/* プロフィール(レベル・EXP・連続日数) */}
@@ -2217,11 +2232,11 @@ export default function MomentumCoach() {
             </div>
           </div>
 
-          <HomeCard emoji="🏐" title="試合モード" accent={C.us} badge="🌦 崩れ予報つき"
-            desc="試合をリアルタイム記録。AIがTOの取り時を判定し、勝率と流れを可視化。さらに『崩れの型』を予知して連続失点する前に警告する。"
+          <HomeCard emoji="🏐" title="試合モード" accent={C.us} badge="⏱ タイムアウト提案つき"
+            desc="試合をリアルタイム記録。流れと勝率を表示し、タイムアウトの取り時を知らせる。連続失点の危険度も表示。"
             onClick={() => { setMatchKind("match"); setSelSlot(null); setMode("setup"); }} />
           <HomeCard emoji="📺" title="観戦・学習モード" accent="#B66EFF"
-            desc="プロや春高の試合を動画・観戦しながら記録。データは自動でAIの学習素材になり、判定精度が上がる。"
+            desc="プロや春高の試合を動画・観戦しながら記録。データは自動で学習センターに貯まり、分析に使える。"
             onClick={() => { setMatchKind("scout"); setSelSlot(null); setMode("setup"); }} />
           {/* ▼ AIフォームラボ: 一旦停止(試合分析・リアルタイム提案に集中)。復活時はこのカードのコメントを外すだけ。エンジン/画面コードは下部に温存。
           <HomeCard emoji="🎥" title="AIフォームラボ" accent={C.warn}
@@ -2229,9 +2244,9 @@ export default function MomentumCoach() {
             desc="カメラ・動画から骨格を端末内でリアルタイム解析。スパイク/サーブを自動検出して採点し、プロのお手本と比較。"
             onClick={() => setMode("form")} />
           */}
-          <HomeCard emoji="🧠" title="AI学習センター" accent={C.ok}
+          <HomeCard emoji="🧠" title="学習センター" accent={C.ok}
             badge={learnEntries.length ? `${learnEntries.length}試合` : null}
-            desc="蓄積データからサイドアウト率・プレー重み・TO効果・サーブ順の強さを学習。AI戦術レポートも生成。"
+            desc="蓄積データからサイドアウト率・プレー重み・TO効果・サーブ順の強さを集計。"
             onClick={() => setMode("learn")} />
 
           <div style={{ fontSize: 10, color: C.dim, textAlign: "center", lineHeight: 1.8 }}>
@@ -2240,11 +2255,11 @@ export default function MomentumCoach() {
         </>) : mode === "learn" ? (<>
           {/* ============ AI学習センター ============ */}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <div style={{ fontWeight: 900, fontSize: 18 }}>🧠 AI学習センター</div>
+            <div style={{ fontWeight: 900, fontSize: 18 }}>🧠 学習センター</div>
             <button style={{ background: "none", border: `1px solid ${C.line}`, color: C.dim, borderRadius: 10, padding: "6px 14px", cursor: "pointer", fontWeight: 700, fontSize: 12 }} onClick={() => setMode("home")}>← ホーム</button>
           </div>
           <div style={{ fontSize: 12, color: C.dim, lineHeight: 1.7 }}>
-            観戦・学習モードで記録した試合や、インポートしたプロ・春高の試合データからAIが統計学習します。学習結果はTO判定・勝率予測・モメンタム計算に自動で反映されます。
+            観戦・学習モードで記録した試合や、インポートしたプロ・春高の試合データを集計します。学習結果はTO判定・勝率予測・モメンタム計算に自動で反映されます。
           </div>
 
           <div style={panel}>
@@ -2263,7 +2278,7 @@ export default function MomentumCoach() {
             </div>
             <button onClick={() => setLearnApply(v => !v)}
               style={btn(learnApply ? "linear-gradient(160deg, #1f5e40, #174530)" : "#232d47", { fontSize: 13, padding: "12px 8px", marginTop: 10, border: `1px solid ${learnApply ? C.ok : C.line}` })}>
-              {learnApply ? "✓ 学習パラメータをAIに適用中(タップでOFF)" : "学習パラメータの適用: OFF(タップでON)"}
+              {learnApply ? "✓ 学習パラメータを適用中(タップでOFF)" : "学習パラメータの適用: OFF(タップでON)"}
             </button>
           </div>
 
@@ -2306,13 +2321,13 @@ export default function MomentumCoach() {
 
           {/* ★連鎖の型ライブラリ(崩れ/反撃パターンの自動発見) */}
           <div style={{ ...panel, border: "1px solid #B66EFF44" }}>
-            <div style={{ fontSize: 12, color: "#B66EFF", fontWeight: 800, marginBottom: 4 }}>🔗 連鎖の型ライブラリ(モメンタム予報の学習元)</div>
+            <div style={{ fontSize: 12, color: "#B66EFF", fontWeight: 800, marginBottom: 4 }}>🔗 連続失点・連続得点のきっかけ</div>
             <div style={{ fontSize: 10, color: C.dim, lineHeight: 1.7, marginBottom: 10 }}>
-              蓄積データから連続失点(崩れ)・連続得点(反撃)の引き金になったプレーを自動抽出。試合中の「🌦 モメンタム予報」はこの型と今の系列を照合して崩壊を予知します。
+              蓄積データから連続失点(崩れ)・連続得点(反撃)の引き金になったプレーを自動抽出。試合中の「連続失点の危険度」に使います。
             </div>
             {!patterns.ready ? (
               <div style={{ fontSize: 12, color: C.dim }}>
-                崩れパターンはまだ検出されていません(連続失点の試合データが2件以上で発見開始)。データが少ない間は、予報はバレーの定石トリガーで動作します。
+                崩れパターンはまだ検出されていません(連続失点の試合データが2件以上で発見開始)。データが少ない間は、連続失点の本数と失点の内容だけで危険度を出します。
               </div>
             ) : (<>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, textAlign: "center", marginBottom: 10 }}>
@@ -2351,7 +2366,8 @@ export default function MomentumCoach() {
             </>)}
           </div>
 
-          <div style={{ ...panel, border: `1px solid ${C.warn}44` }}>
+          {/* 戦術レポートはClaudeが無いと作れないため、APIキー設定時だけ表示 */}
+          {apiKey && <div style={{ ...panel, border: `1px solid ${C.warn}44` }}>
             <div style={{ fontSize: 12, color: C.warn, fontWeight: 800, marginBottom: 10 }}>🎓 AI戦術レポート(学習データ→戦術知見)</div>
             {!scoutRep ? (
               <button style={btn(`linear-gradient(160deg, ${C.warn}, #e0a020)`, { color: "#1a1a1a", fontSize: 15, padding: "14px 8px" })} onClick={genScout} disabled={scoutLoading || !learned}>
@@ -2368,20 +2384,20 @@ export default function MomentumCoach() {
                 <button style={{ background: "none", border: `1px solid ${C.line}`, color: C.dim, borderRadius: 10, padding: "8px 14px", cursor: "pointer", fontWeight: 700, fontSize: 12, marginTop: 6 }} onClick={() => setScoutRep(null)}>↻ 再生成</button>
               </div>
             )}
-          </div>
+          </div>}
 
           {/* ★Claude API接続(任意)。未設定でもルールベース生成で状況対応の助言が出る */}
           <div style={panel}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
               <span style={{ fontSize: 12, color: C.dim, fontWeight: 800 }}>🔑 Claude API接続(任意)</span>
               <span style={{ fontSize: 10, fontWeight: 900, padding: "3px 10px", borderRadius: 8, background: apiKey ? "rgba(70,214,140,.15)" : "rgba(138,150,184,.15)", color: apiKey ? C.ok : C.dim }}>
-                {apiKey ? "✓ 設定済み" : "未設定(内蔵ロジックで動作)"}
+                {apiKey ? "✓ 設定済み" : "未設定(AIなし)"}
               </span>
             </div>
             <input type="password" value={apiKey} onChange={e => saveApiKey(e.target.value.trim())} placeholder="sk-ant-..."
               style={{ width: "100%", boxSizing: "border-box", background: "#EEF2FA", border: `1px solid ${C.line}`, borderRadius: 10, color: C.txt, padding: "11px 10px", fontSize: 13, fontFamily: "monospace", outline: "none" }} />
             <div style={{ fontSize: 10, color: C.dim, marginTop: 6, lineHeight: 1.7 }}>
-              設定するとTO判定・AI実況・戦術レポートがClaude AIで文章生成されます。未設定でも、その時の試合データから内蔵ロジックが助言を組み立てます(毎回内容は変わります)。キーはこの端末のlocalStorageにのみ保存され、Anthropic以外には送信されません。
+              設定すると、タイムアウトの判定・試合の振り返り・戦術レポートにAI(Claude)を使います。未設定のときはAIを使わず、記録したデータの集計だけを表示します。キーはこの端末のlocalStorageにのみ保存され、Anthropic以外には送信されません。
             </div>
           </div>
 
@@ -2709,7 +2725,7 @@ export default function MomentumCoach() {
           </div>
           {matchKind === "scout" && (
             <div style={{ background: "#B66EFF18", border: "1px solid #B66EFF55", borderRadius: 16, padding: "10px 14px", fontSize: 11, fontWeight: 700, color: "#d9b8ff", lineHeight: 1.8 }}>
-              📺 観戦・学習モード: 注目するチームを「自チーム」として記録してください。試合終了時に自動でAI学習データに追加されます(TOのAI警告は出ません)。
+              📺 観戦・学習モード: 注目するチームを「自チーム」として記録してください。試合終了時に自動で学習データに追加されます(タイムアウトの提案は出ません)。
             </div>
           )}
           <div style={{ fontSize: 12, color: C.dim, lineHeight: 1.7 }}>
@@ -2765,7 +2781,7 @@ export default function MomentumCoach() {
                   border: [15, 21, 25].includes(setTarget) ? `1px solid ${C.line}` : `2px solid ${C.warn}`,
                 }} />
             </div>
-            <div style={{ fontSize: 10, color: C.dim, marginTop: 6 }}>勝率予測・AIのタイムアウト判定・セットポイント表示すべてがこの点数に合わせて動きます。</div>
+            <div style={{ fontSize: 10, color: C.dim, marginTop: 6 }}>勝率予測・タイムアウト判定・セットポイント表示すべてがこの点数に合わせて動きます。</div>
           </div>
 
           {renderCourtSetup("us")}
@@ -2781,7 +2797,7 @@ export default function MomentumCoach() {
             const best = bestServeOrder(lineup.us, learned.byServer);
             return (
               <div style={{ ...panel, border: `1px solid ${C.ok}44` }}>
-                <div style={{ fontSize: 12, color: C.ok, fontWeight: 800, marginBottom: 8 }}>🧠 AIローテ最適化(過去{learned.byServerN}ラリーの学習より)</div>
+                <div style={{ fontSize: 12, color: C.ok, fontWeight: 800, marginBottom: 8 }}>🧠 サーブ順の提案(過去{learned.byServerN}ラリーの学習より)</div>
                 {best.offset === 0 ? (
                   <div style={{ fontSize: 12, lineHeight: 1.8 }}>✓ 現在のサーブ順は過去データ上ベストの並びです。</div>
                 ) : (<>
@@ -2816,7 +2832,7 @@ export default function MomentumCoach() {
                 <span style={{ fontSize: 10, fontWeight: 900, color: "#B66EFF", border: "1px solid #B66EFF55", borderRadius: 8, padding: "5px 8px" }}>📺 学習記録中</span>
               )}
               <button style={{ background: voiceOn ? C.warn : "none", border: `1px solid ${voiceOn ? C.warn : C.line}`, color: voiceOn ? "#1a1a1a" : C.dim, borderRadius: 10, padding: "6px 10px", cursor: "pointer", fontWeight: 900, fontSize: 12 }}
-                onClick={() => setVoiceOn(v => !v)} title="AI指示の音声読み上げ">
+                onClick={() => setVoiceOn(v => !v)} title="音声読み上げ">
                 {voiceOn ? "🔊 音声ON" : "🔇 音声"}
               </button>
               <button style={{ background: "none", border: `1px solid ${C.line}`, color: C.dim, borderRadius: 10, padding: "6px 10px", cursor: "pointer", fontWeight: 700, fontSize: 12 }}
@@ -2856,7 +2872,7 @@ export default function MomentumCoach() {
             {/* ★リアルタイム勝率(モンテカルロ予測) */}
             <div style={{ marginTop: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: C.dim, marginBottom: 4 }}>
-                <span>📈 セット獲得確率(AI予測)</span>
+                <span>📈 セット獲得確率(予測)</span>
                 <span style={{ fontFamily: "'Baloo 2'", fontSize: 15, fontWeight: 700, color: wp >= 0.5 ? C.us : C.them }}>{Math.round(wp * 100)}%</span>
               </div>
               <div style={{ height: 12, borderRadius: 6, background: "#FFECEC", overflow: "hidden", position: "relative" }}>
@@ -2893,7 +2909,7 @@ export default function MomentumCoach() {
 
             <div style={{ marginTop: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: C.dim, marginBottom: 4 }}>
-                <span>🤖 AIコーチの警戒度</span>
+                <span>⏱ タイムアウトの警戒度</span>
                 <span style={{ fontWeight: 900, color: threatColor }}>{judging ? "判定中…" : threatLabel}</span>
               </div>
               <div style={{ height: 8, borderRadius: 4, background: "#EEF2FA", overflow: "hidden" }}>
@@ -3120,7 +3136,7 @@ export default function MomentumCoach() {
                   </button>
                   ); })()}
                 </div>
-                <div style={{ fontSize: 10, color: C.dim, marginTop: 6 }}>ポジションは{roster[tm][subbing.out].pos}を引き継ぎます。交代後3本の得点率はAI学習センターに蓄積されます。</div>
+                <div style={{ fontSize: 10, color: C.dim, marginTop: 6 }}>ポジションは{roster[tm][subbing.out].pos}を引き継ぎます。交代後3本の得点率は学習センターに蓄積されます。</div>
               </>)}
             </div>
             );
@@ -3147,11 +3163,10 @@ export default function MomentumCoach() {
                 <span style={{ width: 44, height: 44, borderRadius: "50%", background: `${forecast.level.c}22`, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 24, flexShrink: 0, animation: forecast.risk >= 60 ? "pulse 1.2s infinite" : "none" }}>{coach.face}</span>
                 <span style={{ flex: 1, minWidth: 0 }}>
                   <span key={coach.line} style={{ display: "block", fontSize: 13, fontWeight: 800, lineHeight: 1.45, animation: "slideUp .25s" }}>{coach.line}</span>
-                  <span style={{ display: "block", fontSize: 10, color: C.dim, fontWeight: 700, marginTop: 2 }}>AIコーチ ・ 予報 {forecast.level.t}</span>
+                  <span style={{ display: "block", fontSize: 10, color: C.dim, fontWeight: 700, marginTop: 2 }}>連続失点の危険度: {forecast.level.t}</span>
                 </span>
                 <span style={{ textAlign: "center", flexShrink: 0 }}>
                   <span style={{ display: "block", fontSize: 20 }}>{forecast.level.i}</span>
-                  <span style={{ display: "block", fontFamily: "'Baloo 2'", fontSize: 13, color: forecast.level.c }}>{forecast.risk}%</span>
                 </span>
               </button>
             );
@@ -3170,12 +3185,11 @@ export default function MomentumCoach() {
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                   <div style={{ flex: 1 }}>
                     <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
-                      <span style={{ fontSize: 13, fontWeight: 900 }}>🌦 モメンタム予報</span>
+                      <span style={{ fontSize: 13, fontWeight: 900 }}>🌦 連続失点の危険度</span>
                       <span style={{ fontSize: 12, fontWeight: 900, color: forecast.level.c }}>{forecast.level.t}</span>
                     </div>
                     <div style={{ fontSize: 10, color: C.dim, marginTop: 2 }}>
-                      崩壊リスク <b style={{ fontFamily: "'Baloo 2'", fontSize: 15, color: forecast.level.c }}>{forecast.risk}%</b>
-                      <span style={{ marginLeft: 8 }}>{forecast.learnedHit ? "🧠 学習データ反映" : "定石ベース"}</span>
+                      このまま失点が続きそうかの目安です。今の連続失点の本数と失点の内容から出しています(確率ではありません)。
                     </div>
                   </div>
                   {forecastOpen && forecast.risk < 35 && forecast.trailing < 2 && (
@@ -3202,7 +3216,7 @@ export default function MomentumCoach() {
                   </text>
                 </svg>
                 <div style={{ fontSize: 10, color: C.dim, lineHeight: 1.6 }}>
-                  このまま進むと{N}本後の点差は <b style={{ color: end.p50 >= 0 ? C.us : C.them }}>{end.p50 >= 0 ? "+" : ""}{end.p50}</b> 前後(楽観{end.p90 >= 0 ? "+" : ""}{end.p90}〜悲観{end.p10 >= 0 ? "+" : ""}{end.p10})。帯が下に膨らむほど崩れの危険。
+                  このまま進むと{N}本後の点差は <b style={{ color: end.p50 >= 0 ? C.us : C.them }}>{end.p50 >= 0 ? "+" : ""}{end.p50}</b> 前後(楽観{end.p90 >= 0 ? "+" : ""}{end.p90}〜悲観{end.p10 >= 0 ? "+" : ""}{end.p10})。
                 </div>
               </div>
             </>);
@@ -3211,17 +3225,18 @@ export default function MomentumCoach() {
           {/* ★鬼門ローテ事前警告 */}
           {weakRotNow && !setEnd && (
             <div style={{ background: "rgba(255,200,61,.1)", border: `1px solid ${C.warn}55`, borderRadius: 16, padding: "10px 14px", fontSize: 12, fontWeight: 700, color: C.warn, animation: "slideUp .3s" }}>
-              ⚠ 鬼門のR{curRot + 1}に入りました(今日 {curRotStat.won}得点-{curRotStat.lost}失点)。サーブカットの位置取りを全員で声出し確認!
+              ⚠ 鬼門のR{curRot + 1}に入りました(今日 {curRotStat.won}得点-{curRotStat.lost}失点)。
             </div>
           )}
 
           {verdict && !verdict.alert && (
             <div style={{ background: "#E4F7F0", border: "1px solid #BFEAD9", borderRadius: 18, padding: "12px 16px", animation: "slideUp .3s", fontSize: 13 }}>
               <div style={{ fontWeight: 900, color: C.ok, marginBottom: 4 }}>
-                🤖 AIコーチ判定: タイムアウトはまだ温存 {verdict.offline && <span style={{ color: C.dim, fontWeight: 500 }}>(オフライン判定)</span>}
+                {verdict.offline ? "タイムアウト: まだ様子見" : "🤖 AI判定: タイムアウトはまだ様子見"}
               </div>
               <div style={{ color: C.dim, lineHeight: 1.6 }}>理由: {verdict.reason}</div>
-              <div style={{ marginTop: 6, lineHeight: 1.7 }}>📣 声かけ案: {verdict.advice}</div>
+              {verdict.advice && <div style={{ marginTop: 6, lineHeight: 1.7 }}>📣 声かけ案: {verdict.advice}</div>}
+              {verdict.facts && <div style={{ marginTop: 6, lineHeight: 1.7 }}>{verdict.facts.map((f, i) => <div key={i}>・{f}</div>)}</div>}
             </div>
           )}
 
@@ -3300,10 +3315,10 @@ export default function MomentumCoach() {
 
           {/* ★AI実況ハイライト */}
           <div style={{ ...panel, border: `1px solid ${C.warn}44` }}>
-            <div style={{ fontSize: 12, color: C.warn, fontWeight: 800, marginBottom: 10 }}>🎙 AI実況ハイライト</div>
+            <div style={{ fontSize: 12, color: C.warn, fontWeight: 800, marginBottom: 10 }}>🎙 {apiKey ? "AI実況ハイライト" : "試合の振り返り"}</div>
             {!story ? (
               <button style={btn(`linear-gradient(160deg, ${C.warn}, #e0a020)`, { color: "#1a1a1a", fontSize: 15, padding: "14px 8px" })} onClick={genStory} disabled={storyLoading || allSets.length === 0}>
-                {storyLoading ? "🎙 実況を生成中…" : "🎙 今日の試合をAI実況で振り返る"}
+                {storyLoading ? "🎙 作成中…" : apiKey ? "🎙 今日の試合をAI実況で振り返る" : "🎙 今日の試合を振り返る"}
               </button>
             ) : (
               <div style={{ animation: "slideUp .3s" }}>
@@ -3396,7 +3411,7 @@ export default function MomentumCoach() {
           </div>
 
           <div style={panel}>
-            <div style={{ fontSize: 12, color: C.dim, fontWeight: 800, marginBottom: 10 }}>🔬 AI判定の検証データ(自動収集)</div>
+            <div style={{ fontSize: 12, color: C.dim, fontWeight: 800, marginBottom: 10 }}>🔬 タイムアウト判定の検証データ(自動収集)</div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, textAlign: "center" }}>
               <div style={{ background: "#EEF2FA", borderRadius: 14, padding: 12 }}>
                 <div style={{ fontFamily: "'Baloo 2'", fontSize: 30, color: C.warn }}>{toRate !== null ? `${Math.round(toRate * 100)}%` : "—"}</div>
@@ -3408,7 +3423,7 @@ export default function MomentumCoach() {
               </div>
             </div>
             <div style={{ marginTop: 10, fontSize: 12, lineHeight: 1.7, color: C.dim }}>
-              AI判定回数: <b style={{ color: C.txt }}>{verdictsAll.length}</b>回(警告 {alertVerdicts.length} / 温存 {verdictsAll.length - alertVerdicts.length})
+              判定回数: <b style={{ color: C.txt }}>{verdictsAll.length}</b>回(警告 {alertVerdicts.length} / 温存 {verdictsAll.length - alertVerdicts.length})
               {alertVerdicts.length > 0 && <> / 警告の妥当率: <b style={{ color: C.txt }}>{correctAlerts}/{alertVerdicts.length}</b></>}
             </div>
             {/* ★研究用エクスポート */}
@@ -3454,7 +3469,7 @@ export default function MomentumCoach() {
           </div>
 
           <div style={{ fontSize: 11, color: C.ok, fontWeight: 800, textAlign: "center" }}>
-            🧠 試合終了時のデータはAI学習センターに自動保存されています
+            🧠 試合終了時のデータは学習センターに自動保存されています
           </div>
           <button style={btn(C.surf, { color: C.txt, fontSize: 15, padding: "14px 8px" })} onClick={goHome}>
             🏠 ホームに戻る(記録をリセットして次の試合へ)
@@ -3501,12 +3516,13 @@ export default function MomentumCoach() {
           <div style={{ position: "fixed", inset: 0, background: "rgba(10,15,30,.93)", display: "flex", alignItems: "center", justifyContent: "center", padding: 24, zIndex: 50 }}>
             <div style={{ width: "100%", maxWidth: 400, background: "#FFFFFF", border: `2px solid ${C.them}`, borderRadius: 26, padding: 26, textAlign: "center", animation: "siren 1.1s infinite, slideUp .3s" }}>
               <div style={{ fontSize: 38, animation: "pulse 1s infinite" }}>🚨</div>
-              <div style={{ fontSize: 20, fontWeight: 900, color: C.them, marginTop: 4 }}>AIコーチ判定: 今がタイムアウトの取り時!</div>
-              <div style={{ display: "flex", justifyContent: "center", gap: 2, marginTop: 6 }}>
+              <div style={{ fontSize: 20, fontWeight: 900, color: C.them, marginTop: 4 }}>{alert.offline ? "" : "AI判定: "}今がタイムアウトの取り時!</div>
+              {/* 緊急度の星はClaudeが判定した時だけ(内蔵の判定では常に同じ値で意味がない) */}
+              {!alert.offline && <div style={{ display: "flex", justifyContent: "center", gap: 2, marginTop: 6 }}>
                 {[1, 2, 3, 4, 5].map(i => <span key={i} style={{ fontSize: 16, opacity: i <= (alert.urgency || 3) ? 1 : .25 }}>⭐</span>)}
-              </div>
-              <div style={{ fontSize: 13, color: C.dim, marginTop: 6, fontWeight: 700 }}>理由: {alert.reason} {alert.offline && "(オフライン判定)"}</div>
-              <div style={{ margin: "14px 0", padding: 16, background: "#EEF2FA", borderRadius: 16, fontSize: 15, lineHeight: 1.8, textAlign: "left" }}>📣 {alert.advice}</div>
+              </div>}
+              <div style={{ fontSize: 13, color: C.dim, marginTop: 6, fontWeight: 700 }}>理由: {alert.reason}</div>
+              <div style={{ margin: "14px 0", padding: 16, background: "#EEF2FA", borderRadius: 16, fontSize: 15, lineHeight: 1.8, textAlign: "left" }}>{alert.advice ? <>📣 {alert.advice}</> : alert.facts?.map((f, i) => <div key={i} style={{ paddingLeft: "1em", textIndent: "-1em" }}>・{f}</div>)}</div>
               <button style={btn(C.warn, { color: "#1a1a1a", fontSize: 21, fontWeight: 900, boxShadow: `0 6px 24px ${C.warn}66` })} onPointerDown={press} onPointerUp={release} onPointerLeave={release} onClick={takeTimeout}>
                 ⏱ タイムアウトを取る!(残{timeoutsLeft})
               </button>
@@ -3526,7 +3542,7 @@ export default function MomentumCoach() {
               </svg>
               <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'Baloo 2'", fontSize: 72, fontWeight: 700 }}>{timeout_.sec}</div>
             </div>
-            <div style={{ background: "rgba(0,0,0,.14)", borderRadius: 18, padding: 20, fontSize: 18, fontWeight: 800, lineHeight: 1.9, maxWidth: 380 }}>📣 {timeout_.advice}</div>
+            <div style={{ background: "rgba(0,0,0,.14)", borderRadius: 18, padding: 20, fontSize: 18, fontWeight: 800, lineHeight: 1.9, maxWidth: 380, textAlign: "left" }}>{timeout_.advice ? <>📣 {timeout_.advice}</> : timeout_.facts?.map((f, i) => <div key={i} style={{ paddingLeft: "1em", textIndent: "-1em" }}>・{f}</div>)}</div>
             <button style={{ marginTop: 26, background: "#1a1a1a", color: "#fff", border: "none", borderRadius: 16, padding: "14px 40px", fontSize: 16, fontWeight: 800, cursor: "pointer" }} onClick={() => setTimeoutS(null)}>試合に戻る →</button>
           </div>
         )}
